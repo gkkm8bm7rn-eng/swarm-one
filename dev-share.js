@@ -1,3 +1,4 @@
+import {safeDiagnosticEvent} from "./runtime-policy.mjs";
 const DEBUG_BUFFER_KEY = "swarm-dev-debug-buffer";
 
 function getDebugEvents() {
@@ -18,12 +19,10 @@ function toast(text, ms = 3200) {
 }
 
 async function shareDiagnostics() {
-  const events = getDebugEvents();
+  const events = getDebugEvents().map(safeDiagnosticEvent);
   const report = {
     format: "SWARM_DEV_DIAGNOSTICS",
     exportedAt: new Date().toISOString(),
-    page: location.href,
-    userAgent: navigator.userAgent,
     online: navigator.onLine,
     webgpu: "gpu" in navigator,
     eventCount: events.length,

@@ -1,3 +1,9 @@
+# SWARM One v0.8.3 · Offline recovery candidate
+
+Текущий кандидат и протокол проверок: [Docs/OFFLINE-083.md](Docs/OFFLINE-083.md). **Offline Ready не присвоен.**
+
+Ниже — историческое описание первоначального проекта.
+
 # SWARM One v0.7.1 — Free PWA / iPhone First
 
 Цель этой ветки: **0 обязательных платежей и 0 критических платных зависимостей**.

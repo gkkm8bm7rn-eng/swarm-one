@@ -1,59 +1,64 @@
-const VERSION = "swarm-one-v0.8.2";
+const VERSION = "swarm-one-shell-v0.8.3";
+const PREVIOUS_SHELLS = new Set([VERSION, "swarm-one-v0.8.2"]);
 const SHELL = [
-  "./",
-  "./index.html",
-  "./styles.css",
-  "./app.js?v=0.8.2",
-  "./vision-worker.js?v=0.8.2",
-  "./manifest.webmanifest",
-  "./assets/icon.svg",
-  "./assets/icon-180.png",
-  "./assets/icon-192.png",
-  "./assets/icon-512.png"
+  "./index.html", "./styles.css", "./app.js?v=0.8.3", "./dev-share.js?v=2",
+  "./offline-model.mjs", "./runtime-policy.mjs", "./model-artifacts.mjs",
+  "./vision-worker.js?v=0.8.3", "./vendor/web-llm-0.2.85.mjs",
+  "./manifest.webmanifest", "./assets/icon.svg", "./assets/icon-180.png",
+  "./assets/icon-192.png", "./assets/icon-512.png"
 ];
+const at = path => new URL(path, self.registration.scope).href;
+const shellURLs = new Set(SHELL.map(at));
+const modelPrefix = at("./__swarm_model__/");
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+self.addEventListener("install", event => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(VERSION);
+    await cache.addAll(SHELL.map(p => new Request(at(p), {cache: "reload"})));
+    await self.skipWaiting();
+  })());
 });
-
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith("swarm-one-") && k !== VERSION).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener("message", (event) => {
-  if (event.data?.type === "SKIP_WAITING") self.skipWaiting();
-});
-
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  const url = new URL(req.url);
-  if (req.method !== "GET") return;
-
-  if (url.origin === self.location.origin) {
-    if (req.mode === "navigate") {
-      event.respondWith(
-        fetch(req).then((res) => {
-          const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); return res;
-        }).catch(() => caches.match(new URL("./index.html", self.registration.scope).href))
-      );
-      return;
+self.addEventListener("activate", event => {
+  event.waitUntil((async () => {
+    for (const k of await caches.keys()) {
+      if (/^swarm-one-(shell-)?v\d/.test(k) && !PREVIOUS_SHELLS.has(k)) await caches.delete(k);
     }
-    event.respondWith(
-      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-        const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); return res;
-      }))
-    );
+    await self.clients.claim();
+  })());
+});
+self.addEventListener("message", event => {
+  if (event.data?.type === "SKIP_WAITING") self.skipWaiting();
+  if (event.data?.type === "SWARM_SHELL_STATUS" && event.ports[0]) {
+    event.waitUntil((async () => {
+      const flags = await Promise.all([...shellURLs].map(url => caches.match(url,{cacheName:VERSION})));
+      event.ports[0].postMessage({version: VERSION, complete: flags.every(x => x?.ok)});
+    })());
+  }
+});
+self.addEventListener("fetch", event => {
+  const {request} = event;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.href.startsWith(modelPrefix)) {
+    // Virtual model paths MUST NEVER reach the server, even on a cache miss.
+    event.respondWith((async () => {
+      for (const cacheName of ["webllm/config", "webllm/wasm", "webllm/model"]) {
+        const saved = await caches.match(request, {cacheName});
+        if (saved?.ok) return saved;
+      }
+      return new Response("Pinned local model asset not in cache", {status: 503});
+    })());
     return;
   }
-
-  if (url.hostname === "esm.run") {
-    event.respondWith(
-      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-        const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); return res;
-      }))
-    );
+  if (request.mode === "navigate" && (url.pathname === new URL(self.registration.scope).pathname || url.pathname === new URL(at("./index.html")).pathname)) {
+    event.respondWith(caches.match(at("./index.html"), {cacheName:VERSION}).then(r => r?.ok ? r : fetch(request)));
+    return;
+  }
+  if (shellURLs.has(url.href)) {
+    event.respondWith(caches.match(request, {cacheName:VERSION}).then(r => r?.ok ? r : fetch(request)));
+  } else if (url.searchParams.get("v") === "0.8.2" || url.href === at("./dev-share.js?v=1")) {
+    // Existing documents in the previous version can finish while this version takes control.
+    event.respondWith(caches.match(request, {cacheName:"swarm-one-v0.8.2"}).then(r => r?.ok ? r : fetch(request)));
   }
 });

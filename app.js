@@ -1,6 +1,8 @@
-const APP_VERSION = "0.8.2";
-const MODEL_ID = "Qwen2.5-0.5B-Instruct-q4f16_1-MLC";
-const WEBLLM_URL = "https://esm.run/@mlc-ai/web-llm@0.2.85";
+import {MODEL_ID, MODEL_KEY, MODEL_ROOT, createLocalModel, inspectModel, errorState} from "./offline-model.mjs";
+import {permitsRemoteDiagnostics, safeDiagnosticEvent, verificationSummary} from "./runtime-policy.mjs";
+const APP_VERSION = "0.8.3";
+const WEBLLM_URL = "./vendor/web-llm-0.2.85.mjs";
+const INIT_MARKER = "swarm-text-init:" + MODEL_KEY;
 const VISION_MODEL_ID = "HuggingFaceTB/SmolVLM-256M-Instruct";
 const BLIND_MEMORY_TYPES = new Set(["FACT", "REQUIREMENT", "PREFERENCE"]);
 const MAX_MEMORY_ITEMS = 200;
@@ -38,7 +40,9 @@ const defaultState = () => ({
 let state = defaultState();
 let db = null;
 let engine = null;
-let modelModule = null;
+let appBoot;
+let submitting = false;
+let settingsHydrated = false;
 let modelLoading = false;
 let modelReady = false;
 let cancelRequested = false;
@@ -139,19 +143,24 @@ async function debugEvent(stage, details = {}, level = "info") {
     details: cleanDebugValue(details),
   };
   storeDebugBuffer(payload);
-  if (!debugTopic || !navigator.onLine) return;
-  let body = JSON.stringify(payload);
-  if (body.length > 3900) body = JSON.stringify({ ...payload, details: { truncated: true, preview: body.slice(0, 2600) } });
+  if (!remoteDiagnosticsEnabled()) return;
+  const body = JSON.stringify({type:"SWARM_DEV_EVENT", ...safeDiagnosticEvent(payload)});
   try {
     const res = await fetch(`${DEBUG_ENDPOINT}/${debugTopic}`, {
       method: "POST",
       body,
-      keepalive: true,
+      credentials: "omit",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
     });
     if (!res.ok) console.warn("Debug bridge publish failed", res.status);
   } catch (err) {
     console.warn("Debug bridge unavailable", err);
   }
+}
+
+function remoteDiagnosticsEnabled() {
+  return permitsRemoteDiagnostics({hydrated:settingsHydrated,localOnly:state.settings.localOnly,online:navigator.onLine,topic:debugTopic});
 }
 
 function setDebugTopic(topic) {
@@ -202,6 +211,7 @@ function idbPut(store, value, key) {
     key === undefined ? os.put(value) : os.put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -255,16 +265,22 @@ function taskPacket(task, attachmentText = "") {
 async function callModel(system, user, { maxTokens = 420, temperature = 0.45 } = {}) {
   if (!engine) throw new Error("LOCAL_MODEL_NOT_READY");
   if (cancelRequested) throw new Error("CANCELLED");
-  const response = await engine.chat.completions.create({
+  let response;
+  try { response = await engine.chat.completions.create({
     messages: [
       { role: "system", content: system },
       { role: "user", content: user },
     ],
     temperature,
     max_tokens: maxTokens,
-  });
+  }); } catch (error) {
+    if (["memory-or-gpu","no-webgpu"].includes(errorState(error)) || /ModelNotLoaded/i.test(error?.name || "")) await localModel.invalidate(error);
+    throw error;
+  }
   if (cancelRequested) throw new Error("CANCELLED");
-  return response?.choices?.[0]?.message?.content?.trim() || "Модель не вернула текст.";
+  const answer = response?.choices?.[0]?.message?.content?.trim();
+  if (!answer) throw new Error("Модель не вернула текст.");
+  return answer;
 }
 
 function chooseMode(task) {
@@ -329,7 +345,7 @@ async function runSwarm(task, attachmentText = "") {
 
   if (mode === "s0") {
     setRun("Готово", 100, 0, 1);
-    return { mode, final: candidates[0], candidates, verification: "не запускалась", risks: [] };
+    return { mode, final: candidates[0], candidates, verification: "не запускалась", verificationPerformed: false, risks: [] };
   }
 
   const reveal = candidatesForReveal(candidates);
@@ -349,7 +365,7 @@ async function runSwarm(task, attachmentText = "") {
     const final = await callModel(protocolSystem("судья и финальный редактор"), `${blindPacket}\n\nИСХОДНЫЙ ОТВЕТ:\n${candidates[0]}\n\nВЕРИФИКАЦИЯ:\n${verifier}\n\nСобери лучший финальный ответ. Исправь только подтверждённые проблемы и не скрывай остаточную неопределённость.`, { temperature: 0.2, maxTokens: 520 });
     step++;
     setRun("Готово", 100, 2, 3);
-    return { mode, final, candidates, verifier, verification: verifier, risks: extractRisks(verifier) };
+    return { mode, final, candidates, verifier, verification: verifier, verificationPerformed: true, risks: extractRisks(verifier) };
   }
 
   let repaired = reveal;
@@ -373,6 +389,7 @@ async function runSwarm(task, attachmentText = "") {
     mode, final, candidates, critic, verifier, repaired: mode === "s3" ? repaired : undefined,
     postCheck: mode === "s3" ? postCheck : undefined,
     verification: mode === "s3" ? `${verifier}\n${postCheck}` : verifier,
+    verificationPerformed: true,
     risks: extractRisks(`${verifier}\n${postCheck}`),
   };
 }
@@ -390,7 +407,7 @@ function demoResponse(task) {
   const mode = chooseMode(task);
   return {
     mode,
-    final: `Офлайн-модель ещё не подготовлена. Я не буду имитировать ответ роя без модели.\n\nДля этой задачи выбран режим ${modePlan[mode].label}. Интерфейс, Context Capsule, Recovery Capsule и Ledger уже работают локально. Чтобы SWARM начал реально решать задачи, открой «Настройки» → «Подготовить офлайн» и дождись загрузки модели.`,
+    final: `Текстовая модель недоступна: ${modelStatusText()}. Я не буду имитировать ответ роя.\n\nДля этой задачи выбран режим ${modePlan[mode].label}. Интерфейс, Context Capsule, Recovery Capsule и Ledger уже работают локально. Чтобы SWARM начал реально решать задачи, открой «Настройки» → «Подготовить офлайн» и дождись загрузки модели.`,
     candidates: [], verification: "demo mode — модель не запускалась", risks: ["Ответ по существу задачи не вычислялся."], demo: true,
   };
 }
@@ -635,22 +652,28 @@ function attachmentSummary() {
 
 async function submitPrompt(prefill) {
   const task = (prefill ?? els.promptInput.value).trim();
-  if (!task || modelLoading || visionLoading) return;
-  const imageItems = pendingAttachments.filter((f) => f.kind === "image" && f.blob);
-  const hasImages = imageItems.length > 0;
-  const visible = `${task}${attachmentSummary()}`;
-  const textAttachments = await buildAttachmentText();
-  void debugEvent("prompt_submit", { taskChars: task.length, imageCount: imageItems.length, textAttachmentChars: textAttachments.length, modelReady });
-  state.chats.push({ id: uid(), role: "user", text: visible, ts: nowIso() });
-  await saveState();
-  renderMessages();
-  els.promptInput.value = "";
-  autosize();
-  const oldAttachments = [...pendingAttachments];
-  pendingAttachments = [];
-  renderAttachments();
+  if (!task || submitting || visionLoading) return;
+  submitting = true;
   els.sendButton.disabled = true;
+  const oldAttachments = [...pendingAttachments];
+  let hasImages = false;
+  let accepted = false;
   try {
+    await appBoot;
+    if (modelLoading) await localModel.start().catch(() => null);
+    const imageItems = oldAttachments.filter((f) => f.kind === "image" && f.blob);
+    hasImages = imageItems.length > 0;
+    const visible = `${task}${attachmentSummary()}`;
+    const textAttachments = await buildAttachmentText();
+    void debugEvent("prompt_submit", { taskChars: task.length, imageCount: imageItems.length, textAttachmentChars: textAttachments.length, modelReady });
+    state.chats.push({ id: uid(), role: "user", text: visible, ts: nowIso() });
+    await saveState();
+    renderMessages();
+    els.promptInput.value = "";
+    autosize();
+    pendingAttachments = [];
+    accepted = true;
+    renderAttachments();
     let attachments = textAttachments;
     let visionEvidence = "";
     if (hasImages) {
@@ -670,20 +693,22 @@ async function submitPrompt(prefill) {
     } else {
       result = modelReady ? await runSwarm(task, attachments) : demoResponse(task);
     }
-    const report = `Режим: ${modePlan[result.mode].label} · blind-кандидатов: ${result.candidates.length || 0} · проверка: ${result.verification ? "да" : "нет"}${hasImages ? " · Vision: да" : ""}${result.risks?.length ? ` · риски: ${result.risks.length}` : ""}`;
+    const check = verificationSummary(result);
+    const report = `Режим: ${modePlan[result.mode].label} · blind-кандидатов: ${result.candidates.length || 0} · проверка: ${check.verified ? "локальная" : "не запускалась"}${hasImages ? " · Vision: да" : ""}${result.risks?.length ? ` · риски: ${result.risks.length}` : ""}`;
     state.chats.push({ id: uid(), role: "assistant", text: result.final, ts: nowIso(), report, demo: !!result.demo });
     state.ledger.push({
       id: uid(),
       ts: nowIso(),
-      status: result.demo ? "demo" : "complete",
+      status: check.status,
       mode: result.mode,
       taskSummary: task.slice(0, 180),
       finalSummary: result.final.slice(0, 320),
-      verificationScope: result.demo ? "none" : `local logic/math/source consistency${hasImages ? "; SmolVLM visual sensor" : ""}; no external web verification`,
+      verificationPerformed: check.verified,
+      verificationScope: check.scope,
       unresolvedRisk: result.risks?.join(" ") || "",
       nextAction: result.demo ? "prepare local model" : "",
     });
-    if (!result.demo) {
+    if (!result.demo && !result.visionOnly) {
       await addAudit({ type: "swarm_run", mode: result.mode, task: task.slice(0, 2000), usedVision: hasImages, internal: result });
     }
     await saveState();
@@ -704,8 +729,9 @@ async function submitPrompt(prefill) {
     renderMessages();
   } finally {
     els.runPanel.classList.add("hidden");
+    submitting = false;
     els.sendButton.disabled = false;
-    for (const f of oldAttachments) {
+    for (const f of accepted ? oldAttachments : []) {
       if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
     }
   }
@@ -805,54 +831,75 @@ function renderAttachments() {
   }
 }
 
-async function ensureEngine() {
-  if (modelReady && engine) return engine;
-  if (modelLoading) return null;
-  if (!("gpu" in navigator)) throw new Error("WebGPU недоступен в этом браузере.");
-  modelLoading = true;
-  els.prepareModelButton.disabled = true;
-  els.downloadProgress.classList.remove("hidden");
-  els.downloadProgress.querySelector("span").style.width = "2%";
-  els.modelNote.textContent = "Загружаю WebLLM и модель. На первом запуске это может занять несколько минут.";
-  updateStatus();
-  void debugEvent("text_model_load_start", { modelId: MODEL_ID, library: WEBLLM_URL });
-  try {
-    try {
-      modelModule = modelModule || await import(WEBLLM_URL);
-      void debugEvent("webllm_library_ready", { library: WEBLLM_URL });
-    } catch (err) {
-      void debugEvent("webllm_library_failed", { library: WEBLLM_URL, message: err?.message || String(err), stack: err?.stack || "" }, "error");
-      throw err;
+const modelLabels = {
+  unknown:"проверка не выполнена", missing:"модель не скачана", partial:"загрузка модели неполная",
+  corrupt:"кэш модели повреждён", downloaded:"файлы скачаны и проверены",
+  "no-webgpu":"нет подходящего WebGPU", "memory-or-gpu":"GPU остановлен или не хватило памяти",
+  "storage-full":"не хватает места для модели", "invalid-asset":"файлы не прошли проверку",
+  "init-failed":"не удалось запустить модель", "no-storage":"кэш недоступен",
+  "interrupted":"предыдущий запуск прерван; повтори вручную",
+};
+function modelStatusText() {
+  const {download, engine: phase, error} = localModel.getState();
+  if (phase === "initialized") return "модель запущена";
+  if (phase === "checking") return "проверка файлов";
+  if (phase === "initializing") return "запуск модели";
+  return modelLabels[error || download] || "не удалось запустить модель";
+}
+const localModel = createLocalModel({
+  gpuAvailable: () => !!navigator.gpu,
+  inspect: prepare => {
+    if (!globalThis.caches || !crypto.subtle) throw Object.assign(new Error("Кэш недоступен."), {code:"no-storage"});
+    return inspectModel({
+      prepare, cacheStorage:caches, base:document.baseURI, digest:crypto.subtle.digest.bind(crypto.subtle),
+      fetchFile: url => fetch(url, {credentials:"omit", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(180_000)}),
+      onProgress: ({bytes,total}) => {
+        els.downloadProgress.querySelector("span").style.width = `${Math.max(2,Math.round(100*bytes/total))}%`;
+      },
+    });
+  },
+  load: async () => {
+    const webllm = await import(WEBLLM_URL);
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter?.features.has("shader-f16")) {
+      throw Object.assign(new Error("GPU не поддерживает shader-f16 для этой модели."), {code:"no-webgpu"});
     }
-    let lastBucket = -1;
-    const initProgressCallback = (report) => {
-      const p = Number.isFinite(report?.progress) ? Math.round(report.progress * 100) : 5;
-      els.downloadProgress.querySelector("span").style.width = `${Math.max(2, Math.min(100, p))}%`;
-      els.modelNote.textContent = report?.text || `Подготовка модели: ${p}%`;
-      const bucket = Math.floor(p / 25);
-      if (bucket !== lastBucket) {
-        lastBucket = bucket;
-        void debugEvent("text_model_progress", { progress: p, text: report?.text || "" });
-      }
-    };
+    const record = webllm.prebuiltAppConfig.model_list.find(x => x.model_id === MODEL_ID);
+    if (!record) throw new Error("Запись закреплённой модели отсутствует в WebLLM.");
+    const model = new URL(MODEL_ROOT, document.baseURI).href;
+    const appConfig = {cacheBackend:"cache", model_list:[{...record, model, model_lib:new URL("model.wasm",model).href}]};
+    // Keep an engine handle so a partially initialized GPU model can be unloaded on failure.
+    const instance = new webllm.MLCEngine({ appConfig, logLevel:"WARN" });
+    try { localStorage.setItem(INIT_MARKER, "1"); } catch {}
     try {
-      engine = await modelModule.CreateMLCEngine(MODEL_ID, { initProgressCallback, logLevel: "WARN" }, { context_window_size: 2048 });
-    } catch (err) {
-      void debugEvent("text_model_engine_failed", { modelId: MODEL_ID, message: err?.message || String(err), stack: err?.stack || "" }, "error");
-      throw err;
+      await instance.reload(MODEL_ID, {context_window_size:2048});
+      return instance;
+    } catch (error) {
+      try { await instance.unload(); } catch {}
+      throw error;
+    } finally {
+      try { localStorage.removeItem(INIT_MARKER); } catch {}
     }
-    modelReady = true;
-    els.downloadProgress.querySelector("span").style.width = "100%";
-    els.modelNote.textContent = "Основная модель готова. Полный офлайн-тест оставлен на отдельный этап.";
-    toast("Основная модель готова");
-    await addAudit({ type: "model_ready", model: MODEL_ID, appVersion: APP_VERSION });
-    void debugEvent("text_model_ready", { modelId: MODEL_ID });
-  } finally {
-    modelLoading = false;
-    els.prepareModelButton.disabled = false;
-    updateStatus();
-    updateDiagnostics();
+  },
+  onChange: snapshot => {
+    modelLoading = ["checking","initializing"].includes(snapshot.engine);
+    modelReady = snapshot.engine === "initialized";
+    if (!modelReady) engine = null;
+    els.prepareModelButton.disabled = modelLoading;
+    els.downloadProgress.classList.toggle("hidden", !modelLoading);
+    els.modelNote.textContent = modelStatusText() + ". Офлайн-тест на iPhone не подтверждён.";
+    updateStatus(); void updateDiagnostics();
+  },
+});
+async function ensureEngine(explicit = false) {
+  let interrupted = false;
+  try { interrupted = localStorage.getItem(INIT_MARKER) === "1"; } catch {}
+  if (interrupted && !explicit) {
+    await localModel.invalidate(Object.assign(new Error("Предыдущий запуск прерван."), {code:"interrupted"}));
+    return null;
   }
+  if (interrupted && explicit) try { localStorage.removeItem(INIT_MARKER); } catch {}
+  engine = await localModel.start({prepare: explicit && navigator.onLine});
   return engine;
 }
 
@@ -867,12 +914,12 @@ async function isPersistentStorage() {
 }
 
 async function updateDiagnostics() {
-  els.shellReady.textContent = navigator.serviceWorker?.controller ? "готово" : ("serviceWorker" in navigator ? "установлено/ожидает" : "нет SW");
+  els.shellReady.textContent = await checkShell() ? "кэш проверен" : ("serviceWorker" in navigator ? "не подтверждено" : "нет SW");
   els.gpuReady.textContent = "gpu" in navigator ? "доступен" : "нет";
   els.persistReady.textContent = (await isPersistentStorage()) ? "persistent" : "обычное";
-  els.modelReady.textContent = modelReady ? "готова" : "не загружена";
-  if (els.debugReady) els.debugReady.textContent = debugTopic ? `подключён · ${debugBuffer.length} событий` : `не подключён · ${debugBuffer.length} локальных`;
-  if (els.debugNote) els.debugNote.textContent = debugTopic ? "Технические события отправляются в DEV-канал и остаются в локальном буфере." : "Технические события сохраняются локально; удалённый DEV-канал не подключён.";
+  els.modelReady.textContent = modelStatusText();
+  if (els.debugReady) els.debugReady.textContent = remoteDiagnosticsEnabled() ? `подключён · ${debugBuffer.length} событий` : `не подключён · ${debugBuffer.length} локальных`;
+  if (els.debugNote) els.debugNote.textContent = remoteDiagnosticsEnabled() ? "Технические события отправляются в DEV-канал и остаются в локальном буфере." : "Технические события сохраняются локально; удалённый DEV-канал не подключён.";
 }
 
 function updateStatus() {
@@ -880,28 +927,29 @@ function updateStatus() {
   if (modelLoading) {
     els.statusText.textContent = "Загрузка модели";
   } else if (modelReady) {
-    els.statusText.textContent = "Локально готов";
+    els.statusText.textContent = "Модель запущена";
     els.statusDot.classList.add("ok");
   } else if (!("gpu" in navigator)) {
     els.statusText.textContent = "Нет WebGPU";
     els.statusDot.classList.add("bad");
   } else {
-    els.statusText.textContent = "Нужна модель";
+    els.statusText.textContent = modelStatusText();
   }
-  els.runtimeLabel.textContent = `${debugTopic ? "DEV · " : ""}${navigator.onLine ? "локальный режим · сеть доступна" : "локальный режим · офлайн"}`;
+  els.runtimeLabel.textContent = `${remoteDiagnosticsEnabled() ? "DEV · " : ""}${navigator.onLine ? "локальный режим · сеть доступна" : "локальный режим · офлайн"}`;
   if (els.devBadge) els.devBadge.classList.toggle("hidden", !DEV_MODE);
-  if (els.composerFoot) els.composerFoot.textContent = debugTopic ? "DEV MODE · техническая диагностика подключена; фото и полный текст запроса автоматически не отправляются." : "DEV MODE · технические события сохраняются локально.";
+  if (els.composerFoot) els.composerFoot.textContent = remoteDiagnosticsEnabled() ? "DEV MODE · техническая диагностика подключена; фото и полный текст запроса автоматически не отправляются." : "DEV MODE · технические события сохраняются локально.";
 }
 
 async function showStatus() {
   const persistent = await isPersistentStorage();
   const rows = [
     ["Версия", APP_VERSION], ["Режим", state.settings.localOnly ? "только локально" : "локально + будущие адаптеры"],
-    ["WebGPU", "gpu" in navigator ? "доступен" : "нет"], ["Модель", modelReady ? MODEL_ID : "не загружена"],
+    ["WebGPU", "gpu" in navigator ? "доступен" : "нет"], ["Файлы модели", modelLabels[localModel.getState().download]], ["Движок", modelStatusText()],
+    ["Офлайн-тест на iPhone", "не подтверждён"],
     ["Vision", visionReady ? VISION_MODEL_ID : (visionLoading ? "загружается" : "по требованию")],
     ["Хранилище", persistent ? "persistent" : "browser managed"], ["Сеть", navigator.onLine ? "доступна" : "офлайн"],
     ["Память Context Capsule", `${state.memory.length} записей`], ["Ledger", `${state.ledger.length} записей`],
-    ["DEV Debug Bridge", debugTopic ? `подключён · ${debugBuffer.length} событий` : `не подключён · ${debugBuffer.length} локальных`],
+    ["DEV Debug Bridge", remoteDiagnosticsEnabled() ? `подключён · ${debugBuffer.length} событий` : `не подключён · ${debugBuffer.length} локальных`],
   ];
   els.statusDetails.replaceChildren();
   for (const [a,b] of rows) {
@@ -963,6 +1011,17 @@ async function registerServiceWorker() {
   } catch (err) { console.warn("Service worker registration failed", err); }
 }
 
+function checkShell() {
+  const sw = navigator.serviceWorker?.controller;
+  if (!sw) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    const end = value => { clearTimeout(timer); channel.port1.close(); resolve(value); };
+    const timer = setTimeout(() => end(false), 1200);
+    channel.port1.onmessage = ({data}) => end(data?.version === "swarm-one-shell-v0.8.3" && data.complete === true);
+    sw.postMessage({type:"SWARM_SHELL_STATUS"}, [channel.port2]);
+  });
+}
 function bindEvents() {
   document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.target)));
   document.querySelectorAll(".quick-chip").forEach((b) => b.addEventListener("click", () => { els.promptInput.value = b.dataset.prompt || ""; autosize(); els.promptInput.focus(); }));
@@ -989,15 +1048,15 @@ function bindEvents() {
   els.importFile.addEventListener("change", () => els.importFile.files?.[0] && importRecovery(els.importFile.files[0]));
   els.depthSelect.addEventListener("change", async () => { state.settings.depth = els.depthSelect.value; await saveState(); });
   els.reportToggle.addEventListener("change", async () => { state.settings.report = els.reportToggle.checked; await saveState(); renderMessages(); });
-  els.localOnlyToggle.addEventListener("change", async () => { state.settings.localOnly = els.localOnlyToggle.checked; await saveState(); updateStatus(); });
+  els.localOnlyToggle.addEventListener("change", async () => { state.settings.localOnly = els.localOnlyToggle.checked; await saveState(); updateStatus(); void updateDiagnostics(); });
   els.prepareModelButton.addEventListener("click", async () => {
-    try { await requestPersistentStorage(); await ensureEngine(); }
-    catch (err) { console.error(err); toast(`Модель не подготовлена: ${err?.message || err}`, 5000); els.modelNote.textContent = err?.message || String(err); updateStatus(); }
+    try { await requestPersistentStorage(); await appBoot; await ensureEngine(true); }
+    catch (err) { console.error(err); toast(`Модель не подготовлена: ${err?.message || err}`, 5000); updateStatus(); }
   });
   els.statusButton.addEventListener("click", showStatus);
   els.statusClose.addEventListener("click", () => els.statusDialog.close());
   if (els.debugConnectButton) els.debugConnectButton.addEventListener("click", () => {
-    try { setDebugTopic(els.debugTopicInput?.value); toast("DEV-диагностика подключена"); }
+    try { setDebugTopic(els.debugTopicInput?.value); toast(remoteDiagnosticsEnabled() ? "DEV-диагностика подключена" : "Канал сохранён. Диагностика остаётся локальной."); }
     catch (err) { toast(err?.message || String(err), 4200); }
   });
   if (els.debugDisconnectButton) els.debugDisconnectButton.addEventListener("click", () => { clearDebugTopic(); toast("DEV-диагностика отключена"); });
@@ -1009,20 +1068,24 @@ function bindEvents() {
 
 async function init() {
   bootstrapDebugBridge();
-  bindEvents(); autosize();
+  autosize();
+  navigator.serviceWorker?.addEventListener("controllerchange", () => void updateDiagnostics());
   if (els.debugTopicInput) els.debugTopicInput.value = debugTopic;
   void debugEvent("app_init_start", { secureContext: window.isSecureContext, language: navigator.language || "" });
   try {
     db = await openDB();
     const saved = await idbGet("kv", "state");
     if (saved && typeof saved === "object") state = { ...defaultState(), ...saved, settings: { ...defaultState().settings, ...(saved.settings || {}) } };
+    settingsHydrated = true;
   } catch (err) {
     console.error("IndexedDB unavailable", err); toast("Не удалось открыть локальное хранилище", 4200);
   }
+  bindEvents();
   applySettings(); renderMessages(); renderMemory(); updateStatus(); updateDiagnostics();
-  await registerServiceWorker();
+  void registerServiceWorker();
+  await ensureEngine().catch(() => null);
   setTimeout(updateDiagnostics, 900);
   void debugEvent("app_init_complete", { serviceWorker: !!navigator.serviceWorker?.controller, persistentStorageSupported: !!navigator.storage?.persist });
 }
 
-init();
+appBoot = init();
