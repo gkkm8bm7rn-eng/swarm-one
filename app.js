@@ -1,6 +1,6 @@
 import {MODEL_ID, MODEL_KEY, MODEL_ROOT, createLocalModel, inspectModel, errorState} from "./offline-model.mjs";
 import {permitsRemoteDiagnostics, safeDiagnosticEvent, verificationSummary} from "./runtime-policy.mjs";
-const APP_VERSION = "0.8.3";
+const APP_VERSION = "0.8.3-goal.1";
 const WEBLLM_URL = "./vendor/web-llm-0.2.85.mjs";
 const INIT_MARKER = "swarm-text-init:" + MODEL_KEY;
 const VISION_MODEL_ID = "HuggingFaceTB/SmolVLM-256M-Instruct";
@@ -253,8 +253,24 @@ function getBlindContext() {
   return items.map((m) => `[${m.type}] ${m.text}`).join("\n");
 }
 
+// Goal checks share the existing inference budget. Never treat a model
+// recommendation as permission to act or skip a requested verification.
+function goalInstruction(role) {
+  const aim = "Сверь результат с целью пользователя и его последними уточнениями. Не меняй цель, ограничения и права на действия. Не добавляй согласования без причины.";
+  if (role === "Хранитель цели") {
+    return aim + " Зачем нужен следующий шаг? Дай самостоятельное практическое решение. Если результат уже достаточен, останови доработку. При уходе от цели предложи кратчайшую коррекцию. Если заблокирована только часть, выполни остальное. Не выдавай план за выполненное действие.";
+  }
+  if (role === "судья и финальный редактор") {
+    return aim + " Прекрати необязательные улучшения, если они не влияют на результат. Выдай сам результат. Сохрани обязательные проверки. Укажи только реальные препятствия.";
+  }
+  if (role === "верификатор" || role === "критик-фальсификатор") {
+    return aim + " Укажи, где процесс подменил результат. Отличай обязательные исправления от вкусовых.";
+  }
+  return aim + " Выбери кратчайший достаточный путь к результату.";
+}
+
 function protocolSystem(role) {
-  return `Ты — ${role} внутри SWARM One.\n\nКлючевые правила:\n- Работай только с исходной задачей и разрешённым Context Capsule.\n- Не выдумывай внешнюю проверку: веб-доступа у тебя нет.\n- Разделяй факты, выводы и неопределённость.\n- Не соглашайся автоматически с формулировкой пользователя или другими кандидатами.\n- Отвечай на русском, компактно и по делу.\n- Если данных недостаточно, явно укажи, чего именно не хватает.`;
+  return `Ты — ${role} внутри SWARM One.\n\n${goalInstruction(role)}\n\nКлючевые правила:\n- Работай только с исходной задачей и разрешённым Context Capsule.\n- Не выдумывай внешнюю проверку: веб-доступа у тебя нет.\n- Разделяй факты, выводы и неопределённость.\n- Не соглашайся автоматически с формулировкой пользователя или другими кандидатами.\n- Отвечай на русском, компактно и по делу.\n- Если данных недостаточно, явно укажи, чего именно не хватает.`;
 }
 
 function taskPacket(task, attachmentText = "") {
@@ -332,12 +348,12 @@ async function runSwarm(task, attachmentText = "") {
   cancelRequested = false;
   const blindPacket = taskPacket(task, attachmentText);
   const candidates = [];
-  const roles = ["независимый аналитик", "альтернативный решатель", "практический специалист"];
+  const roles = ["независимый аналитик", "альтернативный решатель", "Хранитель цели"];
   let step = 0;
   const pct = () => Math.round((step / plan.stages) * 100);
 
   for (let i = 0; i < plan.candidates; i++) {
-    setRun(`Blind ${i + 1}/${plan.candidates}: независимое решение`, pct(), i, plan.candidates);
+    setRun(roles[i] === "Хранитель цели" ? "Хранитель цели: проверяем, зачем нужен шаг" : `Blind ${i + 1}/${plan.candidates}: независимое решение`, pct(), i, plan.candidates);
     const prompt = `${blindPacket}\n\nСделай своё решение независимо. Не предполагай, что другие агенты придут к тем же выводам.`;
     candidates.push(await callModel(protocolSystem(roles[i]), prompt, { temperature: 0.52 + i * 0.08, maxTokens: 430 }));
     step++;
@@ -386,7 +402,7 @@ async function runSwarm(task, attachmentText = "") {
   setRun("Готово", 100, 2, 3);
 
   return {
-    mode, final, candidates, critic, verifier, repaired: mode === "s3" ? repaired : undefined,
+    mode, final, candidates, critic, verifier, goalKeeperCandidate: mode === "s3" ? 3 : undefined, repaired: mode === "s3" ? repaired : undefined,
     postCheck: mode === "s3" ? postCheck : undefined,
     verification: mode === "s3" ? `${verifier}\n${postCheck}` : verifier,
     verificationPerformed: true,
@@ -1018,7 +1034,7 @@ function checkShell() {
     const channel = new MessageChannel();
     const end = value => { clearTimeout(timer); channel.port1.close(); resolve(value); };
     const timer = setTimeout(() => end(false), 1200);
-    channel.port1.onmessage = ({data}) => end(data?.version === "swarm-one-shell-v0.8.3" && data.complete === true);
+    channel.port1.onmessage = ({data}) => end(data?.version === "swarm-one-shell-v0.8.3-goal.1" && data.complete === true);
     sw.postMessage({type:"SWARM_SHELL_STATUS"}, [channel.port2]);
   });
 }
