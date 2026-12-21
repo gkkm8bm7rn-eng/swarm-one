@@ -1,9 +1,9 @@
-const VERSION = "swarm-one-shell-v0.8.3";
-const PREVIOUS_SHELLS = new Set([VERSION, "swarm-one-v0.8.2"]);
+const VERSION = "swarm-one-shell-v0.8.3-goal.1";
+const PREVIOUS_SHELLS = new Set([VERSION, "swarm-one-shell-v0.8.3", "swarm-one-v0.8.2"]);
 const SHELL = [
-  "./index.html", "./styles.css", "./app.js?v=0.8.3", "./dev-share.js?v=2",
+  "./index.html", "./styles.css", "./app.js?v=0.8.3-goal.1", "./dev-share.js?v=2",
   "./offline-model.mjs", "./runtime-policy.mjs", "./model-artifacts.mjs",
-  "./vision-worker.js?v=0.8.3", "./vendor/web-llm-0.2.85.mjs",
+  "./vision-worker.js?v=0.8.3-goal.1", "./vendor/web-llm-0.2.85.mjs",
   "./manifest.webmanifest", "./assets/icon.svg", "./assets/icon-180.png",
   "./assets/icon-192.png", "./assets/icon-512.png"
 ];
@@ -57,6 +57,8 @@ self.addEventListener("fetch", event => {
   }
   if (shellURLs.has(url.href)) {
     event.respondWith(caches.match(request, {cacheName:VERSION}).then(r => r?.ok ? r : fetch(request)));
+  } else if (url.searchParams.get("v") === "0.8.3") {
+    event.respondWith(caches.match(request, {cacheName:"swarm-one-shell-v0.8.3"}).then(r => r?.ok ? r : fetch(request)));
   } else if (url.searchParams.get("v") === "0.8.2" || url.href === at("./dev-share.js?v=1")) {
     // Existing documents in the previous version can finish while this version takes control.
     event.respondWith(caches.match(request, {cacheName:"swarm-one-v0.8.2"}).then(r => r?.ok ? r : fetch(request)));
